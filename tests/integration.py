@@ -114,6 +114,12 @@ def run_test(server_binary):
             if not chat.endswith("\tHello drivers"):
                 raise AssertionError("Chat relay content is incorrect: {!r}".format(chat))
 
+            # The server echoes chat to the sender as well as other players.
+            # 服务端也会向发送者回显聊天消息，因此在测试 PING 前先读取回显。
+            own_chat = expect_prefix(first, "CHAT\t")
+            if not own_chat.endswith("\tHello drivers"):
+                raise AssertionError("Sender did not receive its chat echo")
+
             # Ping/pong token echo.
             first.sendall(b"PING\tintegration-token\n")
             if receive_line(first) != "PONG\tintegration-token":
