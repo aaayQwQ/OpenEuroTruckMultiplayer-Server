@@ -65,3 +65,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting changes. Keep code sma
 ## License / 许可证
 
 GNU General Public License version 3 or later. See [COPYING](COPYING).
+
+## Related repository / 关联仓库
+
+- Client: [OpenEuroTruckMultiplayer-Client](https://github.com/aaayQwQ/OpenEuroTruckMultiplayer-Client)
