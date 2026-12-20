@@ -100,6 +100,15 @@ void close_socket(Socket socket)
 #endif
 }
 
+bool socket_call_interrupted()
+{
+#ifdef _WIN32
+  return WSAGetLastError() == WSAEINTR;
+#else
+  return errno == EINTR;
+#endif
+}
+
 void close_client_socket(const std::shared_ptr<Client> &client)
 {
   if (!client)
@@ -290,7 +299,7 @@ bool send_line(const std::shared_ptr<Client> &client, const std::string &line)
       const auto result = ::send(client->socket, packet.data() + sent,
                                  packet.size() - sent, MSG_NOSIGNAL);
 #endif
-      if (result < 0 && errno == EINTR)
+      if (result < 0 && socket_call_interrupted())
         continue;
       if (result <= 0)
         return false;
@@ -328,7 +337,7 @@ bool read_line(Socket socket, std::string &pending, std::string &line)
 #else
       const auto received = ::recv(socket, buffer, sizeof(buffer), 0);
 #endif
-      if (received < 0 && errno == EINTR)
+      if (received < 0 && socket_call_interrupted())
         continue;
       if (received <= 0)
         return false;
@@ -789,8 +798,11 @@ int main(int argc, char **argv)
                 remove_client(client);
               }
 
-            if (active_workers.fetch_sub(1) == 1)
-              worker_condition.notify_all();
+            {
+              std::lock_guard<std::mutex> lock(worker_mutex);
+              if (active_workers.fetch_sub(1) == 1)
+                worker_condition.notify_all();
+            }
           }).detach();
         }
       catch (...)
@@ -799,8 +811,12 @@ int main(int argc, char **argv)
             remove_client(client);
           else
             close_socket(connection);
-          if (worker_reserved && active_workers.fetch_sub(1) == 1)
-            worker_condition.notify_all();
+          if (worker_reserved)
+            {
+              std::lock_guard<std::mutex> lock(worker_mutex);
+              if (active_workers.fetch_sub(1) == 1)
+                worker_condition.notify_all();
+            }
           log("[error] Could not start a client worker thread");
         }
     }
