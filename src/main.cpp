@@ -16,6 +16,8 @@
 #include <cerrno>
 #include <cmath>
 #include <csignal>
+#include <condition_variable>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -77,9 +79,13 @@ struct Client
 std::mutex clients_mutex;
 std::mutex log_mutex;
 std::vector<std::shared_ptr<Client>> clients;
+std::vector<std::shared_ptr<Client>> all_connections;
 std::ofstream log_file;
 std::atomic<std::uint32_t> next_player_id{1};
 std::atomic<bool> server_running{true};
+std::atomic<unsigned int> active_workers{0};
+std::mutex worker_mutex;
+std::condition_variable worker_condition;
 Config server_config;
 
 void close_socket(Socket socket)
@@ -120,6 +126,20 @@ void close_client_socket(const std::shared_ptr<Client> &client)
 void handle_signal(int)
 {
   server_running.store(false);
+}
+
+void set_receive_timeout(Socket socket, unsigned int milliseconds)
+{
+#ifdef _WIN32
+  const DWORD timeout = milliseconds;
+  setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO,
+             reinterpret_cast<const char *>(&timeout), sizeof(timeout));
+#else
+  timeval timeout{};
+  timeout.tv_sec = static_cast<time_t>(milliseconds / 1000);
+  timeout.tv_usec = static_cast<suseconds_t>((milliseconds % 1000) * 1000);
+  setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
 }
 
 std::string trim(std::string value)
@@ -377,6 +397,12 @@ std::vector<std::shared_ptr<Client>> client_snapshot()
   return clients;
 }
 
+std::vector<std::shared_ptr<Client>> all_connection_snapshot()
+{
+  std::lock_guard<std::mutex> lock(clients_mutex);
+  return all_connections;
+}
+
 void broadcast(const std::string &message,
                const std::shared_ptr<Client> &excluded = nullptr)
 {
@@ -409,26 +435,29 @@ void remove_client(const std::shared_ptr<Client> &client)
     return;
 
   client->active.store(false);
-  bool removed = false;
+  bool removed_player = false;
   {
     std::lock_guard<std::mutex> lock(clients_mutex);
     const auto old_size = clients.size();
     clients.erase(std::remove(clients.begin(), clients.end(), client), clients.end());
-    removed = clients.size() != old_size;
+    removed_player = clients.size() != old_size;
+    all_connections.erase(
+        std::remove(all_connections.begin(), all_connections.end(), client),
+        all_connections.end());
   }
 
   close_client_socket(client);
-  if (removed)
+  if (removed_player)
     {
       log("[leave] " + client->name + " (#" + std::to_string(client->id) + ")");
       broadcast("LEAVE\t" + std::to_string(client->id));
     }
 }
 
-void handle_client(Socket socket)
+void handle_client(const std::shared_ptr<Client> &client)
 {
-  auto client = std::make_shared<Client>();
-  client->socket = socket;
+  const Socket socket = client->socket;
+  set_receive_timeout(socket, 15000);
   std::string pending;
   std::string line;
 
@@ -436,16 +465,20 @@ void handle_client(Socket socket)
   // 第一条消息必须是 HELLO<TAB>版本<TAB>昵称。
   if (!read_line(socket, pending, line))
     {
-      close_client_socket(client);
+      remove_client(client);
       return;
     }
+
+  // The handshake timeout is no longer needed after a valid HELLO.
+  // 收到合法 HELLO 后取消握手超时，允许玩家正常长时间游玩。
+  set_receive_timeout(socket, 0);
 
   const auto hello = split_tabs(line);
   if (hello.size() != 3 || hello[0] != "HELLO"
       || hello[1] != std::to_string(protocol_version))
     {
       send_line(client, "ERROR\tprotocol_mismatch");
-      close_client_socket(client);
+      remove_client(client);
       return;
     }
 
@@ -480,7 +513,7 @@ void handle_client(Socket socket)
     {
       if (client->active.load())
         send_line(client, "ERROR\tserver_full");
-      close_client_socket(client);
+      remove_client(client);
       return;
     }
 
@@ -718,21 +751,66 @@ int main(int argc, char **argv)
       if (connection == invalid_socket)
         continue;
 
+      const unsigned int worker_limit =
+          static_cast<unsigned int>(server_config.maximum_players + 8);
+      if (active_workers.load() >= worker_limit)
+        {
+          close_socket(connection);
+          continue;
+        }
+
+      std::shared_ptr<Client> client;
       try
         {
-          std::thread(handle_client, connection).detach();
+          client = std::make_shared<Client>();
+          client->socket = connection;
+          {
+            std::lock_guard<std::mutex> lock(clients_mutex);
+            all_connections.push_back(client);
+          }
+
+          active_workers.fetch_add(1);
+          std::thread([client]() {
+            try
+              {
+                handle_client(client);
+              }
+            catch (const std::exception &error)
+              {
+                log(std::string("[error] Client worker exception: ") + error.what());
+                remove_client(client);
+              }
+            catch (...)
+              {
+                log("[error] Unknown client worker exception");
+                remove_client(client);
+              }
+
+            if (active_workers.fetch_sub(1) == 1)
+              worker_condition.notify_all();
+          }).detach();
         }
       catch (...)
         {
-          close_socket(connection);
+          if (client)
+            remove_client(client);
+          else
+            close_socket(connection);
           log("[error] Could not start a client worker thread");
         }
     }
 
-  // Stop connected sockets so blocked worker threads leave their read loops.
-  // 关闭活动客户端套接字，让阻塞中的工作线程退出读取循环。
-  for (const auto &client : client_snapshot())
+  // Stop authenticated and pre-authentication sockets, then wait for workers.
+  // 关闭已登录与尚未完成握手的连接，并等待工作线程退出。
+  for (const auto &client : all_connection_snapshot())
     close_client_socket(client);
+
+  {
+    std::unique_lock<std::mutex> lock(worker_mutex);
+    worker_condition.wait_for(lock, std::chrono::seconds(5), [] {
+      return active_workers.load() == 0;
+    });
+  }
 
   close_socket(listener);
 #ifdef _WIN32
