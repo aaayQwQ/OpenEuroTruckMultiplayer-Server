@@ -51,12 +51,16 @@ fn broadcast(players: &Shared, line: &str, except: Option<u64>) {
 
 fn send_roster(id: u64, players: &Shared, tx: &std::sync::mpsc::Sender<String>) {
     let _ = tx.send("PLAYERS_BEGIN".into());
-    if let Ok(map) = players.lock() {
-        for player in map.values() {
-            if player.id != id {
-                let _ = tx.send(format!("PLAYER\t{}\t{}", player.id, player.name));
-            }
-        }
+    // Snapshot under the lock, then send after unlocking to avoid recursive locking.
+    // 先在锁内复制快照，再释放锁发送，避免重复获取同一把锁造成死锁。
+    let snapshot = players.lock().map(|map| {
+        map.values()
+            .filter(|player| player.id != id)
+            .map(|player| (player.id, player.name.clone()))
+            .collect::<Vec<_>>()
+    }).unwrap_or_default();
+    for (player_id, player_name) in snapshot {
+        let _ = tx.send(format!("PLAYER\t{}\t{}", player_id, player_name));
     }
     let _ = tx.send("PLAYERS_END".into());
 }
