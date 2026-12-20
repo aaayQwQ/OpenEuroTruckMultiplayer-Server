@@ -111,13 +111,21 @@ fn handle_client(
 
     println!("[join] #{} {} from {}", id, name, peer);
 
-    // Protocol contract: WELCOME is always sent before the initial driver roster.
-    // 协议约定：先发送 WELCOME，再发送初始在线司机列表。
+    // Protocol contract: WELCOME, then POLICY (mods forbidden, mod manager hidden, convoy disabled),
+    // then the initial driver roster.
+    // 协议约定：先发送 WELCOME，再下发 POLICY 线上限制策略（禁 MOD、隐藏 MOD 管理器、禁用内置联运），
+    // 最后发送初始在线司机列表。
     let _ = tx.send(format!(
         "WELCOME\t{}\t{}\t{}",
         PROTOCOL_VERSION,
         id,
         clean(&cfg.server_name, 64)
+    ));
+    let _ = tx.send(format!(
+        "POLICY\t{}\t{}\t{}",
+        if cfg.mods_allowed { 1 } else { 0 },
+        if cfg.mod_manager_visible { 1 } else { 0 },
+        if cfg.convoy_enabled { 1 } else { 0 }
     ));
     state::send_roster(id, &players, &tx);
     state::broadcast(&players, &format!("JOIN\t{}\t{}", id, name), Some(id));
@@ -135,6 +143,15 @@ fn handle_client(
         match f.first().copied().unwrap_or("") {
             "LIST" => state::send_roster(id, &players, &tx),
             "NEARBY" => state::send_nearby(id, cfg.proximity_radius, &players, &tx),
+            "POLICY_CHECK" if f.len() == 2 => {
+                // Reject clients reporting active mods when mods are forbidden online.
+                // 线上禁止使用 MOD 时，拒绝报告已启用 MOD 的客户端。
+                if !cfg.mods_allowed && f[1] != "0" {
+                    let _ = tx.send("ERROR\tmods_forbidden_online".into());
+                    println!("[kick] #{} {} rejected: mods forbidden online", id, name);
+                    break;
+                }
+            }
             "PING" if f.len() == 2 => {
                 let _ = tx.send(format!("PONG\t{}", clean(f[1], 128)));
             }
@@ -205,6 +222,10 @@ pub fn run() {
     println!(
         "[ready] {} listening on {} (max_players={}, radius={}m)",
         cfg.server_name, bind_addr, cfg.max_players, cfg.proximity_radius
+    );
+    println!(
+        "[policy] mods_allowed={}, mod_manager_visible={}, convoy_enabled={}",
+        cfg.mods_allowed, cfg.mod_manager_visible, cfg.convoy_enabled
     );
 
     let players = state::new_shared_players();

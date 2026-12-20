@@ -22,6 +22,15 @@ pub struct ServerConfig {
     pub proximity_radius: f64,
     /// Read timeout (seconds) for idle/dead sockets / 空闲连接读超时（秒）
     pub read_timeout_secs: u64,
+    /// Whether third-party mods are permitted online (default: false).
+    /// 是否允许线上使用第三方 MOD（默认禁止：false）。
+    pub mods_allowed: bool,
+    /// Whether the Mod Manager entry is visible to clients (default: false).
+    /// 是否允许客户端显示 MOD 管理器（默认隐藏：false）。
+    pub mod_manager_visible: bool,
+    /// Whether SCS built-in Convoy is enabled (default: false).
+    /// 是否启用游戏内置 SCS 联运（默认禁用：false）。
+    pub convoy_enabled: bool,
 }
 
 impl Default for ServerConfig {
@@ -33,6 +42,9 @@ impl Default for ServerConfig {
             max_players: 64,
             proximity_radius: 500.0,
             read_timeout_secs: 20,
+            mods_allowed: false,
+            mod_manager_visible: false,
+            convoy_enabled: false,
         }
     }
 }
@@ -58,6 +70,9 @@ server_name=Open Euro Truck Multiplayer
 max_players=64
 proximity_radius=500
 read_timeout_secs=20
+mods_allowed=false
+mod_manager_visible=false
+convoy_enabled=false
 ";
         let _ = fs::write(&config_path, template);
     }
@@ -81,6 +96,13 @@ read_timeout_secs=20
                     "read_timeout_secs" => {
                         cfg.read_timeout_secs = value.parse().unwrap_or(cfg.read_timeout_secs)
                     }
+                    "mods_allowed" => cfg.mods_allowed = value.eq_ignore_ascii_case("true") || value == "1",
+                    "mod_manager_visible" => {
+                        cfg.mod_manager_visible = value.eq_ignore_ascii_case("true") || value == "1"
+                    }
+                    "convoy_enabled" => {
+                        cfg.convoy_enabled = value.eq_ignore_ascii_case("true") || value == "1"
+                    }
                     _ => {}
                 }
             }
@@ -102,6 +124,7 @@ read_timeout_secs=20
                        --name <NAME>           Server display name\n\
                        --max-players <COUNT>   Max concurrent drivers (default: {})\n\
                        --radius <METERS>       Nearby driver radius (default: {})\n\
+                       --allow-mods            Allow third-party mods (default: forbidden)\n\
                        -h, --help              Show this help message",
                     cfg.host, cfg.port, cfg.max_players, cfg.proximity_radius
                 );
@@ -126,6 +149,9 @@ read_timeout_secs=20
             "--radius" if i + 1 < args.len() => {
                 i += 1;
                 cfg.proximity_radius = args[i].parse().unwrap_or(cfg.proximity_radius);
+            }
+            "--allow-mods" => {
+                cfg.mods_allowed = true;
             }
             _ => {}
         }
