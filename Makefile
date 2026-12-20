@@ -39,6 +39,11 @@ $(BUILD_DIR)/%.o: src/%.cpp
 
 check: $(TARGET)
 	$(TARGET) --help
+ifeq ($(OS),Windows_NT)
+	@echo "Protocol integration tests run on POSIX CI; Windows compile and smoke test completed."
+else
+	python3 tests/integration.py $(TARGET)
+endif
 
 # Create a self-contained server directory with local config/data folders.
 # 创建包含本地配置与数据目录的便携式服务端文件夹。
