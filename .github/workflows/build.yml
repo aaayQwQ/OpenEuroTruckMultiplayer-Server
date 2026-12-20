@@ -8,26 +8,17 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - name: Configure Git SHA-256 object format
-        run: git config --global init.defaultObjectFormat sha256
       - uses: actions/checkout@v4
-        with:
-          ref: main
       - name: Build, integration-test and package with GNU Make
         run: |
           make
           make check
           make package
-          make package
 
   windows:
     runs-on: windows-latest
     steps:
-      - name: Configure Git SHA-256 object format
-        run: git config --global init.defaultObjectFormat sha256
       - uses: actions/checkout@v4
-        with:
-          ref: main
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -35,9 +26,16 @@ jobs:
           install: >-
             mingw-w64-x86_64-gcc
             make
-      - name: Build with MinGW-w64 and GNU Make
+      - name: Build, test and package with MinGW-w64 and GNU Make
         shell: msys2 {0}
         run: |
           make
           make check
           make package
+      - name: Upload Windows x64 portable server
+        uses: actions/upload-artifact@v4
+        with:
+          name: OETM-Server-Windows-x64
+          path: dist/OpenEuroTruckMultiplayer-Server/
+          if-no-files-found: error
+          retention-days: 30
