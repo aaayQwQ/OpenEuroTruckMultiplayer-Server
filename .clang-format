@@ -1,0 +1,10 @@
+BasedOnStyle: GNU
+Language: Cpp
+IndentWidth: 2
+TabWidth: 2
+UseTab: Never
+ColumnLimit: 88
+BreakBeforeBraces: GNU
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: Never
+SortIncludes: true
