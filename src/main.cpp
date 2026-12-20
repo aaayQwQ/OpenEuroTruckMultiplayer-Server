@@ -13,15 +13,17 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
-#include <cstdint>
+#include <cerrno>
+#include <cmath>
 #include <csignal>
+#include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits.h>
 #include <memory>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -34,6 +36,7 @@
 #else
 #  include <arpa/inet.h>
 #  include <netinet/in.h>
+#  include <sys/select.h>
 #  include <sys/socket.h>
 #  include <unistd.h>
 #endif
@@ -50,6 +53,8 @@ constexpr Socket invalid_socket = -1;
 
 constexpr int protocol_version = 1;
 constexpr std::size_t maximum_line_size = 4096;
+constexpr std::size_t maximum_chat_size = 500;
+constexpr std::size_t maximum_nickname_size = 32;
 
 struct Config
 {
@@ -66,6 +71,7 @@ struct Client
   std::string name;
   std::mutex send_mutex;
   std::atomic<bool> active{true};
+  std::atomic<bool> socket_closed{false};
 };
 
 std::mutex clients_mutex;
@@ -73,6 +79,7 @@ std::mutex log_mutex;
 std::vector<std::shared_ptr<Client>> clients;
 std::ofstream log_file;
 std::atomic<std::uint32_t> next_player_id{1};
+std::atomic<bool> server_running{true};
 Config server_config;
 
 void close_socket(Socket socket)
@@ -86,6 +93,35 @@ void close_socket(Socket socket)
 #endif
 }
 
+void close_client_socket(const std::shared_ptr<Client> &client)
+{
+  if (!client)
+    return;
+
+  // Mark inactive before waiting for a sender; no new packet may start.
+  // 先标记连接失效，再等待发送锁，防止发送线程与关闭操作争用套接字。
+  client->active.store(false);
+  std::lock_guard<std::mutex> lock(client->send_mutex);
+  if (client->socket_closed.exchange(true))
+    return;
+
+  if (client->socket != invalid_socket)
+    {
+#ifdef _WIN32
+      ::shutdown(client->socket, SD_BOTH);
+#else
+      ::shutdown(client->socket, SHUT_RDWR);
+#endif
+      close_socket(client->socket);
+      client->socket = invalid_socket;
+    }
+}
+
+void handle_signal(int)
+{
+  server_running.store(false);
+}
+
 std::string trim(std::string value)
 {
   const auto first = value.find_first_not_of(" \t\r\n");
@@ -95,6 +131,34 @@ std::string trim(std::string value)
   return value.substr(first, last - first + 1);
 }
 
+void truncate_utf8(std::string &value, std::size_t maximum)
+{
+  if (value.size() <= maximum)
+    return;
+
+  std::size_t cut = maximum;
+  while (cut > 0
+         && (static_cast<unsigned char>(value[cut]) & 0xC0U) == 0x80U)
+    --cut;
+
+  if (cut > 0)
+    {
+      const unsigned char lead = static_cast<unsigned char>(value[cut - 1]);
+      std::size_t expected = 1;
+      if ((lead & 0xE0U) == 0xC0U)
+        expected = 2;
+      else if ((lead & 0xF0U) == 0xE0U)
+        expected = 3;
+      else if ((lead & 0xF8U) == 0xF0U)
+        expected = 4;
+
+      if (maximum - (cut - 1) < expected)
+        --cut;
+    }
+
+  value.resize(cut);
+}
+
 std::string clean_field(std::string value, std::size_t maximum)
 {
   // Protocol fields must never contain line breaks or tab separators.
@@ -102,8 +166,8 @@ std::string clean_field(std::string value, std::size_t maximum)
   for (char &character : value)
     if (character == '\t' || character == '\r' || character == '\n')
       character = ' ';
-  if (value.size() > maximum)
-    value.resize(maximum);
+
+  truncate_utf8(value, maximum);
   return value;
 }
 
@@ -160,32 +224,42 @@ bool load_config(const std::filesystem::path &path, Config &config)
           catch (...) {}
         }
     }
+
+  if (config.name.empty())
+    config.name = "Open Euro Truck Multiplayer";
   return true;
 }
 
-void write_default_config(const std::filesystem::path &path)
+bool write_default_config(const std::filesystem::path &path)
 {
-  std::filesystem::create_directories(path.parent_path());
+  if (!path.parent_path().empty())
+    std::filesystem::create_directories(path.parent_path());
+
   std::ofstream output(path);
   if (!output)
-    return;
+    return false;
+
   output << "# Open Euro Truck Multiplayer Server configuration\n"
          << "# 服务端配置文件；修改后重启服务端生效。\n"
          << "host=0.0.0.0\n"
          << "port=27015\n"
          << "server_name=Open Euro Truck Multiplayer\n"
          << "max_players=64\n";
+  return output.good();
 }
 
 bool send_line(const std::shared_ptr<Client> &client, const std::string &line)
 {
-  if (!client || !client->active.load())
+  if (!client)
     return false;
 
   const std::string packet = line + "\n";
   std::lock_guard<std::mutex> lock(client->send_mutex);
-  std::size_t sent = 0;
+  if (!client->active.load() || client->socket_closed.load()
+      || client->socket == invalid_socket)
+    return false;
 
+  std::size_t sent = 0;
   while (sent < packet.size())
     {
 #ifdef _WIN32
@@ -195,6 +269,8 @@ bool send_line(const std::shared_ptr<Client> &client, const std::string &line)
       const auto result = ::send(client->socket, packet.data() + sent,
                                  packet.size() - sent, MSG_NOSIGNAL);
 #endif
+      if (result < 0 && errno == EINTR)
+        continue;
       if (result <= 0)
         return false;
       sent += static_cast<std::size_t>(result);
@@ -209,6 +285,12 @@ bool read_line(Socket socket, std::string &pending, std::string &line)
       const auto newline = pending.find('\n');
       if (newline != std::string::npos)
         {
+          // Check the line itself, not the entire receive buffer: a buffer can
+          // contain several short messages after one recv() call.
+          // 检查单行长度，而不是整个缓冲区；一次 recv 可能读入多条短消息。
+          if (newline > maximum_line_size)
+            return false;
+
           line = pending.substr(0, newline);
           pending.erase(0, newline + 1);
           if (!line.empty() && line.back() == '\r')
@@ -225,6 +307,8 @@ bool read_line(Socket socket, std::string &pending, std::string &line)
 #else
       const auto received = ::recv(socket, buffer, sizeof(buffer), 0);
 #endif
+      if (received < 0 && errno == EINTR)
+        continue;
       if (received <= 0)
         return false;
       pending.append(buffer, static_cast<std::size_t>(received));
@@ -249,6 +333,44 @@ std::vector<std::string> split_tabs(const std::string &line)
   return fields;
 }
 
+bool parse_position_value(const std::string &field, float maximum,
+                          float &result)
+{
+  if (field.empty())
+    return false;
+
+  char *end = nullptr;
+  errno = 0;
+  const float parsed = std::strtof(field.c_str(), &end);
+  if (errno == ERANGE || end == field.c_str() || *end != '\0'
+      || !std::isfinite(parsed) || std::fabs(parsed) > maximum)
+    return false;
+
+  result = parsed;
+  return true;
+}
+
+bool valid_position_message(const std::vector<std::string> &fields)
+{
+  if (fields.size() != 6 || fields[0] != "POS")
+    return false;
+
+  float x = 0.0F;
+  float y = 0.0F;
+  float z = 0.0F;
+  float yaw = 0.0F;
+  float speed = 0.0F;
+
+  // Reject NaN, infinity, trailing junk, and implausible values before relay.
+  // 转发前拒绝 NaN、无穷大、尾随字符和明显异常的坐标/速度。
+  return parse_position_value(fields[1], 50000000.0F, x)
+      && parse_position_value(fields[2], 50000000.0F, y)
+      && parse_position_value(fields[3], 50000000.0F, z)
+      && parse_position_value(fields[4], 360000.0F, yaw)
+      && parse_position_value(fields[5], 200.0F, speed)
+      && speed >= -200.0F;
+}
+
 std::vector<std::shared_ptr<Client>> client_snapshot()
 {
   std::lock_guard<std::mutex> lock(clients_mutex);
@@ -263,17 +385,30 @@ void broadcast(const std::string &message,
       send_line(client, message);
 }
 
-void send_player_list(const std::shared_ptr<Client> &requester)
+void send_player_list_locked(const std::shared_ptr<Client> &requester)
 {
   send_line(requester, "PLAYERS_BEGIN");
-  for (const auto &client : client_snapshot())
+  for (const auto &client : clients)
     if (client->active.load() && client != requester)
       send_line(requester, "PLAYER\t" + std::to_string(client->id) + "\t" + client->name);
   send_line(requester, "PLAYERS_END");
 }
 
+void send_player_list(const std::shared_ptr<Client> &requester)
+{
+  // Keep the roster snapshot and its three-part response in one membership
+  // critical section, so JOIN/LEAVE events cannot split the list transaction.
+  // 在同一成员锁内发送完整列表，避免 JOIN/LEAVE 插入列表事务中间。
+  std::lock_guard<std::mutex> lock(clients_mutex);
+  send_player_list_locked(requester);
+}
+
 void remove_client(const std::shared_ptr<Client> &client)
 {
+  if (!client)
+    return;
+
+  client->active.store(false);
   bool removed = false;
   {
     std::lock_guard<std::mutex> lock(clients_mutex);
@@ -282,14 +417,12 @@ void remove_client(const std::shared_ptr<Client> &client)
     removed = clients.size() != old_size;
   }
 
-  client->active.store(false);
+  close_client_socket(client);
   if (removed)
     {
       log("[leave] " + client->name + " (#" + std::to_string(client->id) + ")");
       broadcast("LEAVE\t" + std::to_string(client->id));
     }
-  close_socket(client->socket);
-  client->socket = invalid_socket;
 }
 
 void handle_client(Socket socket)
@@ -303,7 +436,7 @@ void handle_client(Socket socket)
   // 第一条消息必须是 HELLO<TAB>版本<TAB>昵称。
   if (!read_line(socket, pending, line))
     {
-      close_socket(socket);
+      close_client_socket(client);
       return;
     }
 
@@ -312,29 +445,45 @@ void handle_client(Socket socket)
       || hello[1] != std::to_string(protocol_version))
     {
       send_line(client, "ERROR\tprotocol_mismatch");
-      close_socket(socket);
+      close_client_socket(client);
       return;
     }
 
-  client->name = clean_field(trim(hello[2]), 32);
+  client->name = clean_field(trim(hello[2]), maximum_nickname_size);
   if (client->name.empty())
     client->name = "Driver";
 
+  bool server_full = false;
   {
     std::lock_guard<std::mutex> lock(clients_mutex);
     if (static_cast<int>(clients.size()) >= server_config.maximum_players)
+      server_full = true;
+    else
       {
-        send_line(client, "ERROR\tserver_full");
-        close_socket(socket);
-        return;
+        client->id = next_player_id.fetch_add(1);
+        clients.push_back(client);
+
+        // Welcome and initial roster are sent while membership is locked.
+        // 加入成员表时锁住成员列表，确保新客户端先收到握手和初始名单。
+        if (!send_line(client, "WELCOME\t" + std::to_string(protocol_version) + "\t"
+                               + std::to_string(client->id) + "\t" + server_config.name))
+          {
+            clients.pop_back();
+            server_full = true;
+          }
+        else
+          send_player_list_locked(client);
       }
-    client->id = next_player_id.fetch_add(1);
-    clients.push_back(client);
   }
 
-  send_line(client, "WELCOME\t" + std::to_string(protocol_version) + "\t"
-                    + std::to_string(client->id) + "\t" + server_config.name);
-  send_player_list(client);
+  if (server_full)
+    {
+      if (client->active.load())
+        send_line(client, "ERROR\tserver_full");
+      close_client_socket(client);
+      return;
+    }
+
   log("[join] " + client->name + " (#" + std::to_string(client->id) + ")");
   broadcast("JOIN\t" + std::to_string(client->id) + "\t" + client->name, client);
 
@@ -347,7 +496,7 @@ void handle_client(Socket socket)
         send_player_list(client);
       else if (line.rfind("CHAT\t", 0) == 0)
         {
-          const std::string message = clean_field(line.substr(5), 500);
+          const std::string message = clean_field(line.substr(5), maximum_chat_size);
           if (!message.empty())
             broadcast("CHAT\t" + std::to_string(client->id) + "\t"
                       + client->name + "\t" + message);
@@ -359,10 +508,12 @@ void handle_client(Socket socket)
           // Position data is relayed only; the game client remains authoritative.
           // 服务端只转发位置数据；游戏状态由客户端游戏集成层提供。
           const auto fields = split_tabs(line);
-          if (fields.size() == 6)
+          if (valid_position_message(fields))
             broadcast("STATE\t" + std::to_string(client->id) + "\t"
                       + fields[1] + "\t" + fields[2] + "\t" + fields[3]
                       + "\t" + fields[4] + "\t" + fields[5], client);
+          else
+            send_line(client, "ERROR\tinvalid_position");
         }
       else if (line == "BYE")
         break;
@@ -386,20 +537,44 @@ void print_help(const char *program)
     << "  --help           Show this help\n";
 }
 
+std::filesystem::path executable_path(const char *argument_zero)
+{
+#ifdef _WIN32
+  std::wstring path(32768, L'\0');
+  const DWORD length = GetModuleFileNameW(nullptr, path.data(),
+                                           static_cast<DWORD>(path.size()));
+  if (length > 0 && length < path.size())
+    {
+      path.resize(length);
+      return std::filesystem::path(path);
+    }
+#else
+  char path[PATH_MAX + 1];
+  const ssize_t length = ::readlink("/proc/self/exe", path, PATH_MAX);
+  if (length > 0)
+    {
+      path[length] = '\0';
+      return std::filesystem::path(path);
+    }
+#endif
+
+  // Fallback for systems without a native executable-path API.
+  // 不支持原生程序路径接口时，退回 argv[0] 的绝对路径。
+  try
+    {
+      return std::filesystem::absolute(argument_zero);
+    }
+  catch (...)
+    {
+      return std::filesystem::current_path() / argument_zero;
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
-  std::filesystem::path executable_path;
-  try
-    {
-      executable_path = std::filesystem::absolute(argv[0]);
-    }
-  catch (...)
-    {
-      executable_path = std::filesystem::current_path() / argv[0];
-    }
-  const auto application_dir = executable_path.parent_path();
+  const auto application_dir = executable_path(argv[0]).parent_path();
   auto config_path = application_dir / "config" / "server.ini";
 
   for (int index = 1; index < argc; ++index)
@@ -412,7 +587,13 @@ int main(int argc, char **argv)
       config_path = argv[++index];
 
   if (!std::filesystem::exists(config_path))
-    write_default_config(config_path);
+    {
+      if (!write_default_config(config_path))
+        {
+          std::cerr << "[error] Cannot create config file: " << config_path << std::endl;
+          return 1;
+        }
+    }
   load_config(config_path, server_config);
 
   for (int index = 1; index < argc; ++index)
@@ -434,7 +615,19 @@ int main(int argc, char **argv)
         }
     }
 
-  std::filesystem::create_directories(application_dir / "data");
+  if (server_config.name.empty())
+    server_config.name = "Open Euro Truck Multiplayer";
+
+  try
+    {
+      std::filesystem::create_directories(application_dir / "data");
+    }
+  catch (const std::exception &error)
+    {
+      std::cerr << "[error] Cannot create portable data directory: "
+                << error.what() << std::endl;
+      return 1;
+    }
   log_file.open(application_dir / "data" / "server.log", std::ios::app);
 
 #ifdef _WIN32
@@ -489,27 +682,62 @@ int main(int argc, char **argv)
       return 1;
     }
 
+  std::signal(SIGINT, handle_signal);
+  std::signal(SIGTERM, handle_signal);
+
   log("[ready] " + server_config.name);
   log("[ready] Listening on " + server_config.host + ":" + std::to_string(server_config.port));
   log("[ready] Press Ctrl+C to stop.");
 
-  for (;;)
+  while (server_running.load())
     {
+      fd_set read_set;
+      FD_ZERO(&read_set);
+      FD_SET(listener, &read_set);
+      timeval timeout{};
+      timeout.tv_sec = 1;
+      timeout.tv_usec = 0;
+
+#ifdef _WIN32
+      const int ready = ::select(0, &read_set, nullptr, nullptr, &timeout);
+#else
+      const int ready = ::select(listener + 1, &read_set, nullptr, nullptr, &timeout);
+#endif
+      if (ready <= 0)
+        continue;
+
       sockaddr_in peer{};
 #ifdef _WIN32
       int peer_size = sizeof(peer);
 #else
       socklen_t peer_size = sizeof(peer);
 #endif
-      const Socket connection = ::accept(listener, reinterpret_cast<sockaddr *>(&peer), &peer_size);
+      const Socket connection = ::accept(listener,
+                                          reinterpret_cast<sockaddr *>(&peer),
+                                          &peer_size);
       if (connection == invalid_socket)
         continue;
-      std::thread(handle_client, connection).detach();
+
+      try
+        {
+          std::thread(handle_client, connection).detach();
+        }
+      catch (...)
+        {
+          close_socket(connection);
+          log("[error] Could not start a client worker thread");
+        }
     }
+
+  // Stop connected sockets so blocked worker threads leave their read loops.
+  // 关闭活动客户端套接字，让阻塞中的工作线程退出读取循环。
+  for (const auto &client : client_snapshot())
+    close_client_socket(client);
 
   close_socket(listener);
 #ifdef _WIN32
   WSACleanup();
 #endif
+  log("[stopped] Server stopped.");
   return 0;
 }
