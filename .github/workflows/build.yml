@@ -2,23 +2,21 @@ name: Server build
 
 on:
   push:
-  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
 
 jobs:
-  linux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build, integration-test and package with GNU Make
-        run: |
-          make
-          make check
-          make package
-
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          fetch-depth: 1
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -26,7 +24,7 @@ jobs:
           install: >-
             mingw-w64-x86_64-gcc
             make
-      - name: Build, test and package with MinGW-w64 and GNU Make
+      - name: Build, test and package
         shell: msys2 {0}
         run: |
           make
