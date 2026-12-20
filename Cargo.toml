@@ -1,0 +1,16 @@
+[package]
+name = "oetm-server"
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Portable headless server for Open Euro Truck Multiplayer"
+
+[[bin]]
+name = "oetm-server"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
