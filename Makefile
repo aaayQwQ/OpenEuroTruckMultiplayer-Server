@@ -18,10 +18,11 @@ SOURCES := src/main.cpp
 OBJECTS := $(SOURCES:src/%.cpp=$(BUILD_DIR)/%.o)
 DEPENDS := $(OBJECTS:.o=.d)
 
+PACKAGE_DIR := dist/OpenEuroTruckMultiplayer-Server
 PREFIX ?= /usr/local
 DESTDIR ?=
 
-.PHONY: all clean distclean check install uninstall
+.PHONY: all clean distclean check install uninstall package
 
 all: $(TARGET)
 
@@ -34,6 +35,14 @@ $(BUILD_DIR)/%.o: src/%.cpp
 
 check: $(TARGET)
 	$(TARGET) --help
+
+# Create a self-contained server directory with local config/data folders.
+# 创建包含本地配置与数据目录的便携式服务端文件夹。
+package: $(TARGET)
+	rm -rf "$(PACKAGE_DIR)"
+	mkdir -p "$(PACKAGE_DIR)/config" "$(PACKAGE_DIR)/data"
+	cp $(TARGET) "$(PACKAGE_DIR)/"
+	cp config/server.ini.example "$(PACKAGE_DIR)/config/server.ini.example"
 
 install: $(TARGET)
 	install -d "$(DESTDIR)$(PREFIX)/bin"
