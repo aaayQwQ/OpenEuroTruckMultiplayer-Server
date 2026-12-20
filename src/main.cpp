@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -796,6 +797,8 @@ int main(int argc, char **argv)
             remove_client(client);
           else
             close_socket(connection);
+          if (active_workers.load() > 0)
+            active_workers.fetch_sub(1);
           log("[error] Could not start a client worker thread");
         }
     }
