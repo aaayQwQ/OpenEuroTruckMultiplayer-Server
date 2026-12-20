@@ -114,20 +114,26 @@ void close_client_socket(const std::shared_ptr<Client> &client)
   if (!client)
     return;
 
-  // Mark inactive before waiting for a sender; no new packet may start.
-  // 先标记连接失效，再等待发送锁，防止发送线程与关闭操作争用套接字。
+  // Stop new sends, then shutdown first to interrupt a sender blocked by a
+  // non-reading peer. Only the winning closer may close the native handle.
+  // 禁止新发送后先 shutdown，打断不读取数据的客户端造成的阻塞发送。
   client->active.store(false);
-  std::lock_guard<std::mutex> lock(client->send_mutex);
   if (client->socket_closed.exchange(true))
     return;
 
-  if (client->socket != invalid_socket)
+  const Socket socket = client->socket;
+  if (socket != invalid_socket)
     {
 #ifdef _WIN32
-      ::shutdown(client->socket, SD_BOTH);
+      ::shutdown(socket, SD_BOTH);
 #else
-      ::shutdown(client->socket, SHUT_RDWR);
+      ::shutdown(socket, SHUT_RDWR);
 #endif
+    }
+
+  std::lock_guard<std::mutex> lock(client->send_mutex);
+  if (client->socket != invalid_socket)
+    {
       close_socket(client->socket);
       client->socket = invalid_socket;
     }
@@ -149,6 +155,20 @@ void set_receive_timeout(Socket socket, unsigned int milliseconds)
   timeout.tv_sec = static_cast<time_t>(milliseconds / 1000);
   timeout.tv_usec = static_cast<suseconds_t>((milliseconds % 1000) * 1000);
   setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
+}
+
+void set_send_timeout(Socket socket, unsigned int milliseconds)
+{
+#ifdef _WIN32
+  const DWORD timeout = milliseconds;
+  setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO,
+             reinterpret_cast<const char *>(&timeout), sizeof(timeout));
+#else
+  timeval timeout{};
+  timeout.tv_sec = static_cast<time_t>(milliseconds / 1000);
+  timeout.tv_usec = static_cast<suseconds_t>((milliseconds % 1000) * 1000);
+  setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 #endif
 }
 
@@ -492,6 +512,7 @@ void handle_client(const std::shared_ptr<Client> &client)
 {
   const Socket socket = client->socket;
   set_receive_timeout(socket, 15000);
+  set_send_timeout(socket, 3000);
   std::string pending;
   std::string line;
 
@@ -852,7 +873,7 @@ int main(int argc, char **argv)
 
   {
     std::unique_lock<std::mutex> lock(worker_mutex);
-    worker_condition.wait_for(lock, std::chrono::seconds(5), [] {
+    worker_condition.wait(lock, [] {
       return active_workers.load() == 0;
     });
   }
