@@ -761,6 +761,7 @@ int main(int argc, char **argv)
         }
 
       std::shared_ptr<Client> client;
+      bool worker_reserved = false;
       try
         {
           client = std::make_shared<Client>();
@@ -771,6 +772,7 @@ int main(int argc, char **argv)
           }
 
           active_workers.fetch_add(1);
+          worker_reserved = true;
           std::thread([client]() {
             try
               {
@@ -797,8 +799,8 @@ int main(int argc, char **argv)
             remove_client(client);
           else
             close_socket(connection);
-          if (active_workers.load() > 0)
-            active_workers.fetch_sub(1);
+          if (worker_reserved && active_workers.fetch_sub(1) == 1)
+            worker_condition.notify_all();
           log("[error] Could not start a client worker thread");
         }
     }
