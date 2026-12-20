@@ -1,0 +1,7 @@
+# Build output / 编译产物
+/build/
+
+# Runtime data is intentionally local to the executable.
+# 运行日志和配置保留在本地，不提交。
+/data/
+config/server.ini
