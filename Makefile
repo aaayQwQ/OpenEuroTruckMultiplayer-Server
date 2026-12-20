@@ -2,6 +2,10 @@
 # GNU Make 构建文件；本项目不使用 CMake。
 
 CXX ?= c++
+EXEEXT :=
+ifeq ($(OS),Windows_NT)
+  EXEEXT := .exe
+endif
 CPPFLAGS ?= -Isrc
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -Wpedantic
 LDFLAGS ?=
@@ -11,7 +15,7 @@ ifeq ($(OS),Windows_NT)
   LDLIBS += -lws2_32
 endif
 
-PROGRAM := oetm-server
+PROGRAM := oetm-server$(EXEEXT)
 BUILD_DIR := build
 TARGET := $(BUILD_DIR)/$(PROGRAM)
 SOURCES := src/main.cpp
