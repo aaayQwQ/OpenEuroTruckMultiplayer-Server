@@ -98,10 +98,12 @@ fn handle(mut stream: TcpStream, players: Shared, next_id: Arc<Mutex<u64>>, max_
             let _ = tx.send("ERROR\tserver_full".into());
             return;
         }
-        send_roster(id, &players, &tx);
         map.insert(id, Player { id, name: name.clone(), tx: tx.clone() });
     }
+    // The protocol requires WELCOME before the initial roster.
+    // 协议要求先发送 WELCOME，再发送初始玩家列表。
     let _ = tx.send(format!("WELCOME\t1\t{}\t{}", id, clean(&server_name, 64)));
+    send_roster(id, &players, &tx);
     broadcast(&players, &format!("JOIN\t{}\t{}", id, name), Some(id));
 
     loop {
