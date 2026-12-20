@@ -12,6 +12,9 @@ LDFLAGS ?=
 LDLIBS ?=
 
 ifeq ($(OS),Windows_NT)
+  # Include the MinGW C/C++ runtime statically for a portable server binary.
+  # Windows 便携版静态链接 MinGW 运行库，减少额外 DLL 依赖。
+  LDFLAGS += -static -static-libgcc -static-libstdc++
   LDLIBS += -lws2_32
 endif
 
@@ -51,7 +54,7 @@ package: $(TARGET)
 	rm -rf "$(PACKAGE_DIR)"
 	mkdir -p "$(PACKAGE_DIR)/config" "$(PACKAGE_DIR)/data"
 	cp $(TARGET) "$(PACKAGE_DIR)/"
-	cp config/server.ini.example "$(PACKAGE_DIR)/config/server.ini.example"
+	cp config/server.ini.example "$(PACKAGE_DIR)/config/server.ini"
 
 install: $(TARGET)
 	install -d "$(DESTDIR)$(PREFIX)/bin"
