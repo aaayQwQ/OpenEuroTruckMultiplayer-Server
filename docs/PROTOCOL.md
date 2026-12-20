@@ -10,6 +10,7 @@ This document is the shared contract between the Client and Server repositories.
 - Fields are separated by TAB (\t).
 - Protocol version: `1`.
 - Maximum accepted line length: 4096 bytes.
+- The server caps simultaneous worker connections at `max_players + 8`; a client must finish its first `HELLO` within 15 seconds.
 - A field must not contain TAB, CR, or LF. Chat clients should replace line breaks before sending.
 
 TCP 字节流，UTF-8 编码，每行一条消息；字段使用制表符分隔。协议版本为 1，单行最大 4096 字节。
