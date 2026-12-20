@@ -278,13 +278,11 @@ bool write_default_config(const std::filesystem::path &path)
   return output.good();
 }
 
-bool send_line(const std::shared_ptr<Client> &client, const std::string &line)
+bool send_bytes_locked(const std::shared_ptr<Client> &client,
+                       const std::string &packet)
 {
-  if (!client)
-    return false;
-
-  const std::string packet = line + "\n";
-  std::lock_guard<std::mutex> lock(client->send_mutex);
+  // Caller must hold client->send_mutex.
+  // 调用者必须已经持有 client->send_mutex。
   if (!client->active.load() || client->socket_closed.load()
       || client->socket == invalid_socket)
     return false;
@@ -306,6 +304,15 @@ bool send_line(const std::shared_ptr<Client> &client, const std::string &line)
       sent += static_cast<std::size_t>(result);
     }
   return true;
+}
+
+bool send_line(const std::shared_ptr<Client> &client, const std::string &line)
+{
+  if (!client)
+    return false;
+
+  std::lock_guard<std::mutex> lock(client->send_mutex);
+  return send_bytes_locked(client, line + "\n");
 }
 
 bool read_line(Socket socket, std::string &pending, std::string &line)
@@ -421,22 +428,39 @@ void broadcast(const std::string &message,
       send_line(client, message);
 }
 
+std::string make_player_list_packet(
+    const std::vector<std::shared_ptr<Client>> &snapshot,
+    const std::shared_ptr<Client> &requester)
+{
+  std::string packet = "PLAYERS_BEGIN\n";
+  for (const auto &client : snapshot)
+    if (client->active.load() && client != requester)
+      packet += "PLAYER\t" + std::to_string(client->id) + "\t"
+          + client->name + "\n";
+  packet += "PLAYERS_END\n";
+  return packet;
+}
+
 void send_player_list_locked(const std::shared_ptr<Client> &requester)
 {
-  send_line(requester, "PLAYERS_BEGIN");
-  for (const auto &client : clients)
-    if (client->active.load() && client != requester)
-      send_line(requester, "PLAYER\t" + std::to_string(client->id) + "\t" + client->name);
-  send_line(requester, "PLAYERS_END");
+  // clients_mutex is held by the caller during initial registration.
+  // 首次加入时由调用者持有 clients_mutex，确保欢迎包和名单先于 JOIN。
+  std::lock_guard<std::mutex> send_lock(requester->send_mutex);
+  send_bytes_locked(requester, make_player_list_packet(clients, requester));
 }
 
 void send_player_list(const std::shared_ptr<Client> &requester)
 {
-  // Keep the roster snapshot and its three-part response in one membership
-  // critical section, so JOIN/LEAVE events cannot split the list transaction.
-  // 在同一成员锁内发送完整列表，避免 JOIN/LEAVE 插入列表事务中间。
-  std::lock_guard<std::mutex> lock(clients_mutex);
-  send_player_list_locked(requester);
+  // Lock the recipient first, then snapshot membership and send the entire
+  // roster as one batch. Slow readers cannot hold the global player lock.
+  // 先锁定接收方，再复制名单并一次发送；慢客户端不会长期占用全局玩家锁。
+  std::lock_guard<std::mutex> send_lock(requester->send_mutex);
+  std::vector<std::shared_ptr<Client>> snapshot;
+  {
+    std::lock_guard<std::mutex> clients_lock(clients_mutex);
+    snapshot = clients;
+  }
+  send_bytes_locked(requester, make_player_list_packet(snapshot, requester));
 }
 
 void remove_client(const std::shared_ptr<Client> &client)
