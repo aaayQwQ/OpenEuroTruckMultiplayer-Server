@@ -22,6 +22,7 @@ Requirements: a C++17 compiler and GNU Make.
 ```sh
 make
 make check
+make package
 ```
 
 The executable is written to `build/oetm-server` (or `build/oetm-server.exe`).
