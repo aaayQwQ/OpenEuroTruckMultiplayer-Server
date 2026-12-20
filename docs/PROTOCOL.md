@@ -40,6 +40,17 @@ TCP 字节流，UTF-8 编码，每行一条消息；字段使用制表符分隔�
 | `STATE<TAB>id<TAB>x<TAB>y<TAB>z<TAB>yaw<TAB>speed` | Relayed vehicle state / 转发车辆状态 |
 | `ERROR<TAB>code` | Rejection or error / 拒绝或错误 |
 
+Known error codes: `protocol_mismatch`, `server_full`, `invalid_position`, `unknown_command`.
+
+已定义的错误码：协议不匹配、服务器已满、车辆位置无效、未知命令。
+
+## Position validation / 位置数据校验
+
+A `POS` message must contain exactly five numeric values after the command:
+`x`, `y`, `z`, `yaw`, and `speed`. Values must be finite numbers and within conservative sanity limits. Invalid packets receive `ERROR<TAB>invalid_position` and are not relayed.
+
+`POS` 命令后必须恰好包含五个数值字段：坐标 x/y/z、朝向 yaw 和速度 speed。数值必须有限且在合理范围内；无效数据会被拒绝，不会转发。
+
 ## Security and authority / 安全与权威
 
 This initial protocol is intended for community-hosted test servers. It has no account authentication, encryption, anti-cheat, or server-side vehicle simulation yet. Do not expose an untrusted public server without adding those protections.
