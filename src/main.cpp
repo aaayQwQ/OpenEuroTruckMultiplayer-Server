@@ -1,0 +1,515 @@
+/*
+ * Open Euro Truck Multiplayer — Server
+ * Copyright (C) Open Euro Truck Multiplayer contributors
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * 本文件实现无 GUI 的跨平台 TCP 服务端。
+ * This file implements the cross-platform, headless TCP server.
+ */
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdint>
+#include <csignal>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#  define WIN32_LEAN_AND_MEAN
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#  include <windows.h>
+#else
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
+#endif
+
+namespace
+{
+#ifdef _WIN32
+using Socket = SOCKET;
+constexpr Socket invalid_socket = INVALID_SOCKET;
+#else
+using Socket = int;
+constexpr Socket invalid_socket = -1;
+#endif
+
+constexpr int protocol_version = 1;
+constexpr std::size_t maximum_line_size = 4096;
+
+struct Config
+{
+  std::string host = "0.0.0.0";
+  unsigned short port = 27015;
+  std::string name = "Open Euro Truck Multiplayer";
+  int maximum_players = 64;
+};
+
+struct Client
+{
+  Socket socket = invalid_socket;
+  std::uint32_t id = 0;
+  std::string name;
+  std::mutex send_mutex;
+  std::atomic<bool> active{true};
+};
+
+std::mutex clients_mutex;
+std::mutex log_mutex;
+std::vector<std::shared_ptr<Client>> clients;
+std::ofstream log_file;
+std::atomic<std::uint32_t> next_player_id{1};
+Config server_config;
+
+void close_socket(Socket socket)
+{
+  if (socket == invalid_socket)
+    return;
+#ifdef _WIN32
+  closesocket(socket);
+#else
+  ::close(socket);
+#endif
+}
+
+std::string trim(std::string value)
+{
+  const auto first = value.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos)
+    return {};
+  const auto last = value.find_last_not_of(" \t\r\n");
+  return value.substr(first, last - first + 1);
+}
+
+std::string clean_field(std::string value, std::size_t maximum)
+{
+  // Protocol fields must never contain line breaks or tab separators.
+  // 协议字段不能包含换行符或制表符，以免破坏消息边界。
+  for (char &character : value)
+    if (character == '\t' || character == '\r' || character == '\n')
+      character = ' ';
+  if (value.size() > maximum)
+    value.resize(maximum);
+  return value;
+}
+
+void log(const std::string &message)
+{
+  std::lock_guard<std::mutex> lock(log_mutex);
+  std::cout << message << std::endl;
+  if (log_file.is_open())
+    log_file << message << std::endl;
+}
+
+bool load_config(const std::filesystem::path &path, Config &config)
+{
+  std::ifstream input(path);
+  if (!input)
+    return false;
+
+  std::string line;
+  while (std::getline(input, line))
+    {
+      line = trim(line);
+      if (line.empty() || line[0] == '#' || line[0] == ';')
+        continue;
+
+      const auto separator = line.find('=');
+      if (separator == std::string::npos)
+        continue;
+
+      const std::string key = trim(line.substr(0, separator));
+      const std::string value = trim(line.substr(separator + 1));
+
+      if (key == "host")
+        config.host = value;
+      else if (key == "port")
+        {
+          try
+            {
+              const int parsed = std::stoi(value);
+              if (parsed >= 1 && parsed <= 65535)
+                config.port = static_cast<unsigned short>(parsed);
+            }
+          catch (...) {}
+        }
+      else if (key == "server_name")
+        config.name = clean_field(value, 64);
+      else if (key == "max_players")
+        {
+          try
+            {
+              const int parsed = std::stoi(value);
+              if (parsed >= 1 && parsed <= 512)
+                config.maximum_players = parsed;
+            }
+          catch (...) {}
+        }
+    }
+  return true;
+}
+
+void write_default_config(const std::filesystem::path &path)
+{
+  std::filesystem::create_directories(path.parent_path());
+  std::ofstream output(path);
+  if (!output)
+    return;
+  output << "# Open Euro Truck Multiplayer Server configuration\n"
+         << "# 服务端配置文件；修改后重启服务端生效。\n"
+         << "host=0.0.0.0\n"
+         << "port=27015\n"
+         << "server_name=Open Euro Truck Multiplayer\n"
+         << "max_players=64\n";
+}
+
+bool send_line(const std::shared_ptr<Client> &client, const std::string &line)
+{
+  if (!client || !client->active.load())
+    return false;
+
+  const std::string packet = line + "\n";
+  std::lock_guard<std::mutex> lock(client->send_mutex);
+  std::size_t sent = 0;
+
+  while (sent < packet.size())
+    {
+#ifdef _WIN32
+      const int result = ::send(client->socket, packet.data() + sent,
+                                static_cast<int>(packet.size() - sent), 0);
+#else
+      const auto result = ::send(client->socket, packet.data() + sent,
+                                 packet.size() - sent, MSG_NOSIGNAL);
+#endif
+      if (result <= 0)
+        return false;
+      sent += static_cast<std::size_t>(result);
+    }
+  return true;
+}
+
+bool read_line(Socket socket, std::string &pending, std::string &line)
+{
+  for (;;)
+    {
+      const auto newline = pending.find('\n');
+      if (newline != std::string::npos)
+        {
+          line = pending.substr(0, newline);
+          pending.erase(0, newline + 1);
+          if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+          return true;
+        }
+
+      if (pending.size() > maximum_line_size)
+        return false;
+
+      char buffer[1024];
+#ifdef _WIN32
+      const int received = ::recv(socket, buffer, sizeof(buffer), 0);
+#else
+      const auto received = ::recv(socket, buffer, sizeof(buffer), 0);
+#endif
+      if (received <= 0)
+        return false;
+      pending.append(buffer, static_cast<std::size_t>(received));
+    }
+}
+
+std::vector<std::string> split_tabs(const std::string &line)
+{
+  std::vector<std::string> fields;
+  std::size_t start = 0;
+  for (;;)
+    {
+      const auto tab = line.find('\t', start);
+      if (tab == std::string::npos)
+        {
+          fields.push_back(line.substr(start));
+          break;
+        }
+      fields.push_back(line.substr(start, tab - start));
+      start = tab + 1;
+    }
+  return fields;
+}
+
+std::vector<std::shared_ptr<Client>> client_snapshot()
+{
+  std::lock_guard<std::mutex> lock(clients_mutex);
+  return clients;
+}
+
+void broadcast(const std::string &message,
+               const std::shared_ptr<Client> &excluded = nullptr)
+{
+  for (const auto &client : client_snapshot())
+    if (client != excluded && client->active.load())
+      send_line(client, message);
+}
+
+void send_player_list(const std::shared_ptr<Client> &requester)
+{
+  send_line(requester, "PLAYERS_BEGIN");
+  for (const auto &client : client_snapshot())
+    if (client->active.load() && client != requester)
+      send_line(requester, "PLAYER\t" + std::to_string(client->id) + "\t" + client->name);
+  send_line(requester, "PLAYERS_END");
+}
+
+void remove_client(const std::shared_ptr<Client> &client)
+{
+  bool removed = false;
+  {
+    std::lock_guard<std::mutex> lock(clients_mutex);
+    const auto old_size = clients.size();
+    clients.erase(std::remove(clients.begin(), clients.end(), client), clients.end());
+    removed = clients.size() != old_size;
+  }
+
+  client->active.store(false);
+  if (removed)
+    {
+      log("[leave] " + client->name + " (#" + std::to_string(client->id) + ")");
+      broadcast("LEAVE\t" + std::to_string(client->id));
+    }
+  close_socket(client->socket);
+  client->socket = invalid_socket;
+}
+
+void handle_client(Socket socket)
+{
+  auto client = std::make_shared<Client>();
+  client->socket = socket;
+  std::string pending;
+  std::string line;
+
+  // The first line must be HELLO<TAB>version<TAB>nickname.
+  // 第一条消息必须是 HELLO<TAB>版本<TAB>昵称。
+  if (!read_line(socket, pending, line))
+    {
+      close_socket(socket);
+      return;
+    }
+
+  const auto hello = split_tabs(line);
+  if (hello.size() != 3 || hello[0] != "HELLO"
+      || hello[1] != std::to_string(protocol_version))
+    {
+      send_line(client, "ERROR\tprotocol_mismatch");
+      close_socket(socket);
+      return;
+    }
+
+  client->name = clean_field(trim(hello[2]), 32);
+  if (client->name.empty())
+    client->name = "Driver";
+
+  {
+    std::lock_guard<std::mutex> lock(clients_mutex);
+    if (static_cast<int>(clients.size()) >= server_config.maximum_players)
+      {
+        send_line(client, "ERROR\tserver_full");
+        close_socket(socket);
+        return;
+      }
+    client->id = next_player_id.fetch_add(1);
+    clients.push_back(client);
+  }
+
+  send_line(client, "WELCOME\t" + std::to_string(protocol_version) + "\t"
+                    + std::to_string(client->id) + "\t" + server_config.name);
+  send_player_list(client);
+  log("[join] " + client->name + " (#" + std::to_string(client->id) + ")");
+  broadcast("JOIN\t" + std::to_string(client->id) + "\t" + client->name, client);
+
+  while (client->active.load() && read_line(socket, pending, line))
+    {
+      if (line.empty())
+        continue;
+
+      if (line == "LIST")
+        send_player_list(client);
+      else if (line.rfind("CHAT\t", 0) == 0)
+        {
+          const std::string message = clean_field(line.substr(5), 500);
+          if (!message.empty())
+            broadcast("CHAT\t" + std::to_string(client->id) + "\t"
+                      + client->name + "\t" + message);
+        }
+      else if (line.rfind("PING\t", 0) == 0)
+        send_line(client, "PONG\t" + clean_field(line.substr(5), 64));
+      else if (line.rfind("POS\t", 0) == 0)
+        {
+          // Position data is relayed only; the game client remains authoritative.
+          // 服务端只转发位置数据；游戏状态由客户端游戏集成层提供。
+          const auto fields = split_tabs(line);
+          if (fields.size() == 6)
+            broadcast("STATE\t" + std::to_string(client->id) + "\t"
+                      + fields[1] + "\t" + fields[2] + "\t" + fields[3]
+                      + "\t" + fields[4] + "\t" + fields[5], client);
+        }
+      else if (line == "BYE")
+        break;
+      else
+        send_line(client, "ERROR\tunknown_command");
+    }
+
+  remove_client(client);
+}
+
+void print_help(const char *program)
+{
+  std::cout
+    << "Open Euro Truck Multiplayer Server\n"
+    << "Usage: " << program << " [options]\n\n"
+    << "Options:\n"
+    << "  --host ADDRESS   IPv4 bind address (default: 0.0.0.0)\n"
+    << "  --port PORT      TCP port (default: 27015)\n"
+    << "  --name NAME      Server name\n"
+    << "  --config PATH    Configuration file path\n"
+    << "  --help           Show this help\n";
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+  std::filesystem::path executable_path;
+  try
+    {
+      executable_path = std::filesystem::absolute(argv[0]);
+    }
+  catch (...)
+    {
+      executable_path = std::filesystem::current_path() / argv[0];
+    }
+  const auto application_dir = executable_path.parent_path();
+  auto config_path = application_dir / "config" / "server.ini";
+
+  for (int index = 1; index < argc; ++index)
+    if (std::string(argv[index]) == "--help")
+      {
+        print_help(argv[0]);
+        return 0;
+      }
+    else if (std::string(argv[index]) == "--config" && index + 1 < argc)
+      config_path = argv[++index];
+
+  if (!std::filesystem::exists(config_path))
+    write_default_config(config_path);
+  load_config(config_path, server_config);
+
+  for (int index = 1; index < argc; ++index)
+    {
+      const std::string argument = argv[index];
+      if (argument == "--host" && index + 1 < argc)
+        server_config.host = argv[++index];
+      else if (argument == "--name" && index + 1 < argc)
+        server_config.name = clean_field(argv[++index], 64);
+      else if (argument == "--port" && index + 1 < argc)
+        {
+          try
+            {
+              const int value = std::stoi(argv[++index]);
+              if (value >= 1 && value <= 65535)
+                server_config.port = static_cast<unsigned short>(value);
+            }
+          catch (...) {}
+        }
+    }
+
+  std::filesystem::create_directories(application_dir / "data");
+  log_file.open(application_dir / "data" / "server.log", std::ios::app);
+
+#ifdef _WIN32
+  WSADATA winsock_data{};
+  if (WSAStartup(MAKEWORD(2, 2), &winsock_data) != 0)
+    {
+      log("[error] WSAStartup failed");
+      return 1;
+    }
+#endif
+
+  const Socket listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (listener == invalid_socket)
+    {
+      log("[error] Could not create listening socket");
+#ifdef _WIN32
+      WSACleanup();
+#endif
+      return 1;
+    }
+
+  int reuse_address = 1;
+  setsockopt(listener, SOL_SOCKET, SO_REUSEADDR,
+#ifdef _WIN32
+             reinterpret_cast<const char *>(&reuse_address),
+#else
+             &reuse_address,
+#endif
+             sizeof(reuse_address));
+
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_port = htons(server_config.port);
+  if (inet_pton(AF_INET, server_config.host.c_str(), &address.sin_addr) != 1)
+    {
+      log("[error] Invalid IPv4 bind address: " + server_config.host);
+      close_socket(listener);
+#ifdef _WIN32
+      WSACleanup();
+#endif
+      return 1;
+    }
+
+  if (::bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0
+      || ::listen(listener, 64) != 0)
+    {
+      log("[error] Could not bind/listen. Check the address, port, and permissions.");
+      close_socket(listener);
+#ifdef _WIN32
+      WSACleanup();
+#endif
+      return 1;
+    }
+
+  log("[ready] " + server_config.name);
+  log("[ready] Listening on " + server_config.host + ":" + std::to_string(server_config.port));
+  log("[ready] Press Ctrl+C to stop.");
+
+  for (;;)
+    {
+      sockaddr_in peer{};
+#ifdef _WIN32
+      int peer_size = sizeof(peer);
+#else
+      socklen_t peer_size = sizeof(peer);
+#endif
+      const Socket connection = ::accept(listener, reinterpret_cast<sockaddr *>(&peer), &peer_size);
+      if (connection == invalid_socket)
+        continue;
+      std::thread(handle_client, connection).detach();
+    }
+
+  close_socket(listener);
+#ifdef _WIN32
+  WSACleanup();
+#endif
+  return 0;
+}
