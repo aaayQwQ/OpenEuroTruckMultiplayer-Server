@@ -108,6 +108,15 @@ def run_test(server_binary):
             if "\tBob" not in join:
                 raise AssertionError("JOIN message did not contain Bob's nickname")
 
+            # LIST requests must return a complete, self-excluding roster.
+            second.sendall(b"LIST\n")
+            if receive_line(second) != "PLAYERS_BEGIN":
+                raise AssertionError("LIST did not begin with PLAYERS_BEGIN")
+            if not expect_prefix(second, "PLAYER\t").endswith("\tAlice"):
+                raise AssertionError("LIST did not include Alice")
+            if receive_line(second) != "PLAYERS_END":
+                raise AssertionError("LIST did not end with PLAYERS_END")
+
             # Chat relay.
             first.sendall("CHAT\tHello drivers\n".encode("utf-8"))
             chat = expect_prefix(second, "CHAT\t")
@@ -157,6 +166,13 @@ def run_test(server_binary):
             if oversized.recv(1) != b"":
                 raise AssertionError("Overlong protocol line was not closed")
             oversized.close()
+
+            # Unsupported protocol versions must be rejected cleanly.
+            invalid_version = connect_when_ready(port, process)
+            invalid_version.sendall(b"HELLO\t99\tWrongVersion\n")
+            if receive_line(invalid_version) != "ERROR\tprotocol_mismatch":
+                raise AssertionError("Unsupported protocol version was not rejected")
+            invalid_version.close()
 
         finally:
             for connection in (first, second):
