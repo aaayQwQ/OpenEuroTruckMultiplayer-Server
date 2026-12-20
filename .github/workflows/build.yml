@@ -18,6 +18,7 @@ jobs:
           make
           make check
           make package
+          make package
 
   windows:
     runs-on: windows-latest
