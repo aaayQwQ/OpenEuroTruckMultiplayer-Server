@@ -17,9 +17,18 @@ jobs:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: rust-v1.0.0
+      - name: Download source (SHA-256 repository compatible)
+        shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($IsWindows) {
+            Invoke-WebRequest -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" } -Uri "https://api.github.com/repos/aaayQwQ/OpenEuroTruckMultiplayer-Server/tarball/refs/heads/rust-v1.0.0" -OutFile source.tar.gz
+            tar -xzf source.tar.gz --strip-components=1
+            Remove-Item source.tar.gz
+          } else {
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/aaayQwQ/OpenEuroTruckMultiplayer-Server/tarball/refs/heads/rust-v1.0.0" | tar -xz --strip-components=1
+          }
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --release
       - run: cargo build --release
