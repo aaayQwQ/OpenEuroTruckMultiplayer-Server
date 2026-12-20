@@ -5,3 +5,4 @@
 # 运行日志和配置保留在本地，不提交。
 /data/
 config/server.ini
+\n# Staged portable package\n/dist/\n
