@@ -1,8 +1,0 @@
-# Open Euro Truck Multiplayer Server
-# 服务端配置。将此文件复制为 server.ini 后编辑。
-# Config changes take effect after restarting the server.
-
-host=0.0.0.0
-port=27015
-server_name=Open Euro Truck Multiplayer
-max_players=64
