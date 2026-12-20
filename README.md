@@ -42,7 +42,9 @@ On first launch the server creates `config/server.ini` and `data/server.log` bes
 ./oetm-server --help
 ```
 
-The default TCP port is **27015**. Configure your firewall/router yourself when accepting connections from the Internet.
+The default TCP port is **27015**. The server accepts at most `max_players + 8` simultaneous worker connections (including clients that have not finished their handshake); incomplete handshakes time out after 15 seconds. Ctrl+C stops the listener and closes active connections. Configure your firewall/router yourself when accepting connections from the Internet.
+
+`make check` runs a local TCP integration test on POSIX systems. The test covers handshake, roster, JOIN/LEAVE, chat echo, PING/PONG, position validation, player limits, and oversized protocol lines. Windows CI performs the MinGW build and command-line smoke test.
 
 ## Current scope / 当前范围
 
